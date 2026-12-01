@@ -1,11 +1,12 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Form, Formik, getIn, useFormikContext } from "formik";
 import * as Yup from "yup";
 import { Oswald } from "next/font/google";
 import FormikController from "@/custom-components/formik/formik-controller";
+import DateStrip from "./Date-strip";
 
 const condensed = Oswald({ subsets: ["latin"], weight: ["500", "600", "700"] });
 
@@ -104,6 +105,11 @@ const sum = (o: Record<string, number> | undefined) =>
 const pad = (n: number) => String(n).padStart(2, "0");
 const toISO = (d: Date) =>
   `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+// NEW: "2026-11-28" -> Date (local), used to feed the DateStrip
+const fromISO = (iso: string) => {
+  const [y, m, d] = iso.split("-").map(Number);
+  return new Date(y, m - 1, d);
+};
 const isoInDays = (n: number) => {
   const d = new Date();
   d.setDate(d.getDate() + n);
@@ -463,9 +469,12 @@ function TimeSlotPicker({ cfg, formik }: { cfg: BookingConfig; formik: any }) {
 
   if (status === "loading") {
     return (
-      <div className="grid grid-cols-4 gap-2 sm:grid-cols-5" aria-busy="true">
+      <div className="flex gap-2 overflow-hidden" aria-busy="true">
         {Array.from({ length: 10 }).map((_, i) => (
-          <div key={i} className="h-9 animate-pulse rounded-lg bg-slate-100" />
+          <div
+            key={i}
+            className="h-12 w-20 shrink-0 animate-pulse rounded-lg bg-slate-100"
+          />
         ))}
       </div>
     );
@@ -505,7 +514,7 @@ function TimeSlotPicker({ cfg, formik }: { cfg: BookingConfig; formik: any }) {
           {notice}
         </p>
       )}
-      <div className="grid grid-cols-4 gap-2 sm:grid-cols-5">
+      <div className="flex snap-x gap-2 overflow-x-auto pb-2 [scrollbar-width:thin]">
         {slots.map((s) => {
           const active = time === s.teeTime;
           return (
@@ -516,18 +525,14 @@ function TimeSlotPicker({ cfg, formik }: { cfg: BookingConfig; formik: any }) {
                 setFieldValue("time", s.teeTime);
                 setFieldTouched("time", true, false);
               }}
-              className={`rounded-lg border py-2 text-sm transition ${
+              className={`w-20 shrink-0 snap-start rounded-lg border py-2 text-sm transition ${
                 active
                   ? "border-[#0E9F4F] bg-[#0E9F4F] font-semibold text-white"
                   : "border-slate-300 text-slate-700 hover:border-[#0E9F4F]"
               }`}
             >
               {s.teeTime}
-              <span
-                className={`block text-[10px] ${active ? "text-white/80" : "text-slate-400"}`}
-              >
-                {s.placesLeft} left
-              </span>
+            
             </button>
           );
         })}
@@ -546,10 +551,19 @@ const LEGEND = `${condensed.className} mb-3 text-xl uppercase text-slate-900`;
 
 /* ---------- all the fieldsets ---------- */
 function Fields({ cfg }: { cfg: BookingConfig }) {
-  const { values } = useFormikContext<BookingValues>();
+  // CHANGED: also take errors, setFieldValue and setFieldTouched (for the strip)
+  const { values, errors, setFieldValue, setFieldTouched } =
+    useFormikContext<BookingValues>();
   const max = cfg.maxPerTier ?? 40;
   const total = sum(values.counts);
   const window_ = dateWindow(cfg);
+
+  // NEW: stable Date objects for the strip (so it doesn't reset on every render)
+  const minDate = useMemo(() => fromISO(window_.min), [window_.min]);
+  const maxDate = useMemo(
+    () => (window_.max ? fromISO(window_.max) : undefined),
+    [window_.max],
+  );
 
   // clamped number input wired to Formik by dotted path, e.g. "counts.saarc"
   const num = (
@@ -623,24 +637,29 @@ function Fields({ cfg }: { cfg: BookingConfig }) {
   };
 
   return (
-    <div className="space-y-8 rounded-3xl bg-white p-6 shadow-xl ring-1 ring-slate-200 sm:p-8 lg:col-span-2">
+    <div className="min-w-0 space-y-8 rounded-3xl bg-white p-6 shadow-xl ring-1 ring-slate-200 sm:p-8 lg:col-span-2">
       {/* date and time */}
-      <fieldset>
+      <fieldset className="min-w-0">
         <legend className={LEGEND}>
           {hasTime(cfg) ? "Date and time" : "Date"}
         </legend>
-        <div className="max-w-xs">
-          <FormikController
-            name="date"
-            label={cfg.dateLabel ?? "Date"}
-            className={SMALL_LABEL}
-            fieldstyle={INPUT}
-            fieldConfig={{
-              type: "input",
-              subType: "date",
-              inputProps: { min: window_.min, max: window_.max },
+
+        {/* CHANGED: the date input is now the DateStrip, same "date" field in Formik */}
+        <div>
+          <DateStrip
+            value={values.date ? fromISO(values.date) : undefined}
+            minDate={minDate}
+            maxDate={maxDate}
+            onChange={(d) => {
+              setFieldValue("date", toISO(d));
+              setFieldTouched("date", true, false);
             }}
           />
+          {errors.date && (
+            <p role="alert" className="mt-1.5 text-xs text-red-600">
+              {errors.date}
+            </p>
+          )}
           {window_.max && (
             <p className="mt-1.5 text-xs text-slate-500">
               Bookings open up to {windowLabel(cfg.maxAdvanceDays!)} ahead
@@ -648,6 +667,7 @@ function Fields({ cfg }: { cfg: BookingConfig }) {
             </p>
           )}
         </div>
+
         {hasTime(cfg) && (
           <div className="mt-4">
             <FormikController
