@@ -33,22 +33,7 @@ export default function Home() {
         />
         {/* dark overlay so text stays readable */}
         <div className="absolute inset-0 bg-gradient-to-b from-black/50 via-black/20 to-black/60" />
-        <div
-          className={cn(
-            CONTAINER,
-            "relative z-10 flex h-full flex-col justify-end pb-14 sm:pb-20",
-          )}
-        >
-          <p className="text-xs font-semibold uppercase tracking-[0.2em] text-amber-300">
-            Reservations
-          </p>
-          <h1 className="mt-2 text-4xl font-bold tracking-tight text-white sm:text-6xl">
-            Book your time on the course
-          </h1>
-          <p className="mt-3 max-w-xl text-sm text-white/80 sm:text-base">
-            Groups and tour operators can reserve several players at once.
-          </p>
-        </div>
+   
       </section>
       <div>
         <BulkBookingPage />

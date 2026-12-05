@@ -105,7 +105,7 @@ const sum = (o: Record<string, number> | undefined) =>
 const pad = (n: number) => String(n).padStart(2, "0");
 const toISO = (d: Date) =>
   `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-// NEW: "2026-11-28" -> Date (local), used to feed the DateStrip
+// "2026-11-28" -> Date (local), used to feed the DateStrip
 const fromISO = (iso: string) => {
   const [y, m, d] = iso.split("-").map(Number);
   return new Date(y, m - 1, d);
@@ -147,6 +147,71 @@ const isUpcoming = (date: string, time: string) => {
   const [h, m] = time.split(":").map(Number);
   const now = new Date();
   return h * 60 + m > now.getHours() * 60 + now.getMinutes();
+};
+
+/* ---------- hour bands: 7:00 - 8:00 am, 8:00 - 9:00 am ... built from the slots ---------- */
+
+// 7 -> { n: "7:00", s: "am" }, 12 -> "12:00 pm", 13 -> "1:00 pm"
+const to12h = (h: number) => ({
+  n: `${h % 12 === 0 ? 12 : h % 12}:00`,
+  s: h >= 12 && h < 24 ? "pm" : "am",
+});
+
+// 7 -> "7:00 - 8:00 am", 11 -> "11:00 am - 12:00 pm", 12 -> "12:00 - 1:00 pm"
+export const hourLabel = (h: number) => {
+  const a = to12h(h);
+  const b = to12h(h + 1);
+  return a.s === b.s
+    ? `${a.n} - ${b.n} ${b.s}`
+    : `${a.n} ${a.s} - ${b.n} ${b.s}`;
+};
+
+// "07:00" -> "7:00 - 8:00 am" (used in the summary card)
+export const bandLabel = (time: string) =>
+  time ? hourLabel(parseInt(time.split(":")[0], 10)) : "";
+
+export type HourBand = {
+  hour: number; // 7
+  label: string; // "7:00 - 8:00 am"
+  slots: TeeTime[]; // the real 07:00 and 07:30 slots
+  placesLeft: number; // sum of placesLeft of all slots in the band
+};
+
+export const groupByHour = (slots: TeeTime[]): HourBand[] => {
+  const map = new Map<number, HourBand>();
+  for (const s of slots) {
+    const hour = parseInt(s.teeTime.split(":")[0], 10);
+    if (!map.has(hour)) {
+      map.set(hour, {
+        hour,
+        label: hourLabel(hour),
+        slots: [],
+        placesLeft: 0,
+      });
+    }
+    const band = map.get(hour)!;
+    band.slots.push(s);
+    band.placesLeft += s.placesLeft;
+  }
+  return [...map.values()]
+    .map((b) => ({
+      ...b,
+      slots: [...b.slots].sort((a, c) => a.teeTime.localeCompare(c.teeTime)),
+    }))
+    .sort((a, b) => a.hour - b.hour);
+};
+
+// Spread N players over the band's slots (each slot's placesLeft is its max)
+export const allocatePlayers = (band: HourBand, players: number) => {
+  let left = players;
+  const result: { teeTime: string; golfers: number }[] = [];
+  for (const s of band.slots) {
+    if (left <= 0) break;
+    const take = Math.min(s.placesLeft, left);
+    if (take > 0) result.push({ teeTime: s.teeTime, golfers: take });
+    left -= take;
+  }
+  return left === 0 ? result : null; // null = not enough space in this hour
 };
 
 function calculate(v: BookingValues, cfg: BookingConfig): BookingSummary {
@@ -371,7 +436,7 @@ function NumberField({
   );
 }
 
-/* ---------- tee times for the chosen date; skips forward when a date is empty ---------- */
+/* ---------- hour bands for the chosen date (horizontal slider); skips forward when a date is empty ---------- */
 function TimeSlotPicker({ cfg, formik }: { cfg: BookingConfig; formik: any }) {
   const date: string = formik.values.date;
   const time: string = formik.values.time;
@@ -461,6 +526,21 @@ function TimeSlotPicker({ cfg, formik }: { cfg: BookingConfig; formik: any }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [date, retry]);
 
+  // group the slots into hour bands and compare with the number of players
+  const bands = useMemo(() => groupByHour(slots), [slots]);
+  const players = sum(formik.values.counts);
+  const selectedHour = time ? parseInt(time.split(":")[0], 10) : null;
+
+  // if the group size grows and the chosen hour no longer fits, clear it
+  useEffect(() => {
+    if (selectedHour === null) return;
+    const band = bands.find((b) => b.hour === selectedHour);
+    if (!band || players > band.placesLeft) {
+      setFieldValue("time", "");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [players, bands]);
+
   const box = "rounded-xl bg-slate-50 px-3 py-3 text-sm text-slate-500";
 
   if (!date) {
@@ -470,10 +550,10 @@ function TimeSlotPicker({ cfg, formik }: { cfg: BookingConfig; formik: any }) {
   if (status === "loading") {
     return (
       <div className="flex gap-2 overflow-hidden" aria-busy="true">
-        {Array.from({ length: 10 }).map((_, i) => (
+        {Array.from({ length: 6 }).map((_, i) => (
           <div
             key={i}
-            className="h-12 w-20 shrink-0 animate-pulse rounded-lg bg-slate-100"
+            className="h-14 w-44 shrink-0 animate-pulse rounded-lg bg-slate-100"
           />
         ))}
       </div>
@@ -498,7 +578,7 @@ function TimeSlotPicker({ cfg, formik }: { cfg: BookingConfig; formik: any }) {
     );
   }
 
-  if (slots.length === 0) {
+  if (bands.length === 0) {
     return (
       <p className={box}>
         No tee times available in the next {MAX_SKIP_DAYS} days. Please try
@@ -514,25 +594,31 @@ function TimeSlotPicker({ cfg, formik }: { cfg: BookingConfig; formik: any }) {
           {notice}
         </p>
       )}
-      <div className="flex snap-x gap-2 overflow-x-auto pb-2 [scrollbar-width:thin]">
-        {slots.map((s) => {
-          const active = time === s.teeTime;
+
+      <div className="flex snap-x snap-mandatory gap-2 overflow-x-auto pb-2 [scrollbar-width:thin]">
+        {bands.map((b) => {
+          const active = selectedHour === b.hour;
+          const tooMany = players > b.placesLeft; // not enough room for this group
           return (
             <button
-              key={s.teeTime}
+              key={b.hour}
               type="button"
+              disabled={tooMany}
               onClick={() => {
-                setFieldValue("time", s.teeTime);
+                // store the first tee time of the band, e.g. "07:00"
+                setFieldValue("time", b.slots[0].teeTime);
                 setFieldTouched("time", true, false);
               }}
-              className={`w-20 shrink-0 snap-start rounded-lg border py-2 text-sm transition ${
+              className={`w-44 shrink-0 snap-start rounded-lg border px-3 py-2 text-left transition disabled:cursor-not-allowed disabled:opacity-40 ${
                 active
-                  ? "border-[#0E9F4F] bg-[#0E9F4F] font-semibold text-white"
+                  ? "border-[#0E9F4F] bg-[#0E9F4F] text-white"
                   : "border-slate-300 text-slate-700 hover:border-[#0E9F4F]"
               }`}
             >
-              {s.teeTime}
-            
+              <span className="block whitespace-nowrap text-sm font-semibold">
+                {b.label}
+              </span>
+          
             </button>
           );
         })}
@@ -551,14 +637,13 @@ const LEGEND = `${condensed.className} mb-3 text-xl uppercase text-slate-900`;
 
 /* ---------- all the fieldsets ---------- */
 function Fields({ cfg }: { cfg: BookingConfig }) {
-  // CHANGED: also take errors, setFieldValue and setFieldTouched (for the strip)
   const { values, errors, setFieldValue, setFieldTouched } =
     useFormikContext<BookingValues>();
   const max = cfg.maxPerTier ?? 40;
   const total = sum(values.counts);
   const window_ = dateWindow(cfg);
 
-  // NEW: stable Date objects for the strip (so it doesn't reset on every render)
+  // stable Date objects for the strip (so it doesn't reset on every render)
   const minDate = useMemo(() => fromISO(window_.min), [window_.min]);
   const maxDate = useMemo(
     () => (window_.max ? fromISO(window_.max) : undefined),
@@ -644,7 +729,6 @@ function Fields({ cfg }: { cfg: BookingConfig }) {
           {hasTime(cfg) ? "Date and time" : "Date"}
         </legend>
 
-        {/* CHANGED: the date input is now the DateStrip, same "date" field in Formik */}
         <div>
           <DateStrip
             value={values.date ? fromISO(values.date) : undefined}
@@ -801,7 +885,11 @@ function SummaryCard({ cfg }: { cfg: BookingConfig }) {
             cfg.dateLabel ?? "Date",
             values.date ? formatDate(values.date) : "—",
           )}
-          {hasTime(cfg) && row(cfg.timeLabel ?? "Time", values.time || "—")}
+          {hasTime(cfg) &&
+            row(
+              cfg.timeLabel ?? "Time",
+              values.time ? bandLabel(values.time) : "—",
+            )}
           {cfg.tiers.map((t) =>
             row(`${t.label} ${cfg.noun}`, String(values.counts[t.id] ?? 0)),
           )}

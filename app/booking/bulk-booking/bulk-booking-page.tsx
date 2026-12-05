@@ -9,6 +9,8 @@ import { Oswald } from "next/font/google";
 import BookingForm, {
   type BookingValues,
   type BookingSummary,
+  allocatePlayers,
+  groupByHour,
 } from "./components/booking-from";
 import { golfBooking } from "./data";
 import { AuthModal } from "@/app/(auth)/Auth-modal";
@@ -18,6 +20,7 @@ import { useCheckout } from "@/app/context/checkout-context";
 import type { Course } from "@/app/homepagecomponents/golfcourse/courses";
 import ImageSliderCard from "../booking-component/image-slider-component";
 import { useBookingMutation } from "../booking-steps/Review&pay/tanstack";
+import { splitAcrossSlots } from "./helper/helper";
 
 const condensed = Oswald({
   subsets: ["latin"],
@@ -486,40 +489,73 @@ export default function BulkBookingPage() {
     const saarcGolfers = Number(values.counts.saarc) || 0;
     const nonSaarcGolfers = Number(values.counts.nonSaarc) || 0;
     const rightHanded = Number(values.splits.hand?.right) || 0;
-    const leftHanded = Number(values.splits.hand?.left) || 0;
     const totalGolfers = saarcGolfers + nonSaarcGolfers;
 
-    const res = await createBooking({
-      customerId: String(currentUser.id),
-      teeDate: values.date,
-      teeTime: values.time,
-      golfCourseId: 1,
-      golferCategoryId: 1,
-      numberOfGolfers: totalGolfers,
-      no_of_right_handed: rightHanded,
-      no_of_left_handed: leftHanded,
-      notes: `Bulk booking: ${saarcGolfers} SAARC, ${nonSaarcGolfers} non-SAARC. Total $${summary.total}.${
-        values.extras.notes ? ` ${values.extras.notes}` : ""
-      }`,
-      items: [],
-      status: "pending",
-    });
+    // 1. fresh availability (the form or a saved draft may be stale)
+    const slots = await golfBooking.fetchTimeSlots!(values.date);
+    const hour = parseInt(values.time.split(":")[0], 10);
+    const band = groupByHour(slots.filter((s) => s.placesLeft > 0)).find(
+      (b) => b.hour === hour,
+    );
 
-    // the API returns { success, message, data: { id, ... } }
-    const body: any = (res as any)?.data ?? res;
-    const booking = body?.data ?? body;
-    const id = booking?.id;
-
-    if (!id) {
-      console.error("No booking id in response", res);
-      throw new Error("Booking was not created. Please try again.");
+    // 2. spread the golfers over the real tee times
+    const allocation = band ? allocatePlayers(band, totalGolfers) : null;
+    if (!allocation) {
+      throw new Error("This hour just filled up. Please choose another time.");
     }
 
-    setCheckout({ orderId: String(id), values, summary, user: currentUser });
-    setSuccessMessage(body?.message || "Booking created successfully");
+    const chunks = splitAcrossSlots(
+      allocation,
+      saarcGolfers,
+      nonSaarcGolfers,
+      rightHanded,
+    );
+
+    // 3. one booking per tee time, one after another
+    const orderIds: string[] = [];
+    let lastBody: any = null;
+
+    for (const c of chunks) {
+      const res = await createBooking({
+        customerId: String(currentUser.id),
+        teeDate: values.date,
+        teeTime: c.teeTime,
+        golfCourseId: 1,
+        golferCategoryId: 1,
+        numberOfGolfers: c.golfers,
+        no_of_right_handed: c.right,
+        no_of_left_handed: c.left,
+        notes: `Bulk booking: ${c.saarc} SAARC, ${c.nonSaarc} non-SAARC. Group total $${summary.total}.${
+          values.extras.notes ? ` ${values.extras.notes}` : ""
+        }`,
+        items: [],
+        status: "pending",
+      });
+
+      const body: any = (res as any)?.data ?? res;
+      const booking = body?.data ?? body;
+      if (!booking?.id) {
+        console.error("No booking id in response", res);
+        throw new Error(
+          orderIds.length
+            ? "Part of your booking was created but one tee time failed. Please contact us."
+            : "Booking was not created. Please try again.",
+        );
+      }
+      orderIds.push(String(booking.id));
+      lastBody = body;
+    }
+
+    setCheckout({
+      orderId: orderIds[0],
+      // orderIds, // new: all bookings of this group
+      values,
+      summary,
+      user: currentUser,
+    });
+    setSuccessMessage(lastBody?.message || "Booking created successfully");
     setTimeout(() => router.push("/payment"), 1800);
   }
-
   // Google sign-in reloads the whole page, so the promise in requireUser()
   // is gone. We saved the form in sessionStorage before leaving; when the
   // page loads again with a signed-in user, finish the booking from that.
@@ -610,7 +646,7 @@ export default function BulkBookingPage() {
           <h2
             className={`${condensed.className} mb-4 text-2xl font-bold uppercase tracking-tight text-slate-900`}
           >
-            Reserve your tee time
+            Book your round
           </h2>
           {error && (
             <p
